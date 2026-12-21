@@ -12,8 +12,8 @@ Little-endian GGUF v2/v3 and big-endian v3 are supported. Big-endian v2 is
 refused as "Big-endian GGUF requires version 3". Other versions are refused
 with the four version bytes and both UINT32 interpretations, byte order
 unknown, rather than inferring big-endian from an unrecognized little-endian
-value. A file that begins with the `GGUF` magic but ends before the fixed
-24-byte header (magic, version, tensor count and metadata count) fails with
+value. A file that begins with the `GGUF` magic, or holds only its first one
+to three bytes, but ends before the fixed 24-byte header (magic, version, tensor count and metadata count) fails with
 `failure_kind: "truncated"`, `details.format: "model"`, `details.offset: 0`,
 `details.field: "header"`, `details.available_bytes`, and
 `details.required_bytes: 24`. An unsupported version in a file of at least 8
@@ -94,6 +94,23 @@ padding is present. For zero-tensor metadata-only files that end at the
 directory, it is the directory end; no tensor payload is implied. A partial
 alignment gap is rejected as `truncated`. `header_length` still ends at the
 directory, before any padding.
+
+For example, compare three GGUF v3 files with zero metadata rows,
+zero tensors and the default 32-byte alignment. Each directory ends
+at byte 24. Running `rea inspect-model-artifact sample.gguf --json`
+on each file distinguishes an absent padding region from a short one.
+
+| File size | Result                             | `tensor_data_offset` |
+| --------- | ---------------------------------- | -------------------- |
+| 24 bytes  | Accepted at the directory end      | 24                   |
+| 28 bytes  | Truncated inside the alignment gap | No completed result  |
+| 32 bytes  | Accepted at the aligned boundary   | 32                   |
+
+For the 28-byte file, the message compares whole-file sizes (28 of 32).
+The structured error counts bytes from `details.offset: 24`, so
+`details.available_bytes` is 4 and `details.required_bytes` is 8.
+Both describe the same four-byte shortfall. Recover the original file
+before retrying. Adding or removing padding would change the evidence.
 
 `hash: "full"` additionally streams the remaining file bytes through SHA-256.
 It returns a full-file digest and Evidence subject, while retaining the same
@@ -394,17 +411,28 @@ is missing. `inspect-model-artifact --json` reports `unsupported_target` with
 Retrieve the complete file before checking which protocol it uses. A lone
 `0x7f`, for example, does not identify a pickle and is reported as `malformed`.
 
+A file holding only the first one to three bytes of the ZIP local header
+signature (`50 4B 03 04`) is reported as `unsupported_target` with
+`details.failure_kind` set to `truncated`, `details.field` set to `header`,
+`details.available_bytes` set to the file length, and `details.required_bytes`
+set to `4`.
+
 `format` is `pytorch-zip`, `pytorch-legacy` or `pickle`:
 
 - `pytorch-zip`: the archive's single `<name>/data.pkl` record names the
   archive prefix. `pytorch.records` lists `data.pkl`, `version` (or
   `.data/version`), `byteorder`, `.data/serialization_id`, `.format_version`,
   `.storage_alignment`, unreferenced `data/<key>` records and any other record,
-  with small text values. `version` and `alignment` come from the `version` and
-  `.storage_alignment` records. `byte_order` comes from the `byteorder` record;
-  when it is absent, PyTorch's loader assumes little-endian, but REA reports
-  `null`. `header_length` and `header_sha256` cover the uncompressed `data.pkl`
-  record, and header-mode `bytes_read` counts the record bytes REA read, not
+  with small text values. REA reads recognized text records up to 4,096 bytes
+  and trims their values except for `byteorder`. An inspected `byteorder`
+  record must contain exactly `little` or `big`. Values such as `little\n`,
+  ` little`, or `Big` are reported as `malformed`. An absent record or one
+  skipped because of its size yields `byte_order: null` with a limitation.
+  PyTorch exposes a [configurable fallback byte order](https://docs.pytorch.org/docs/stable/notes/serialization.html#torch.serialization.set_default_load_endianness)
+  for archives that omit the record. `version` and `alignment` come from the
+  `version` and `.storage_alignment` records. `header_length` and
+  `header_sha256` cover the uncompressed `data.pkl` record, and header-mode
+  `bytes_read` counts the record bytes REA read, not
   ZIP directory reads. Storage bytes are records, so tensor `file_offset` and
   `tensor_data_offset` are `null`, `data_offset` is relative to the storage
   record and `source_offset` is relative to `data.pkl`. A storage that the
@@ -455,10 +483,16 @@ dtype `torch.save` serializes, and the other arguments those functions take:
 quantization schemes. For every other name, a limitation states
 that loading the file with an unrestricted unpickler would import or call it.
 A separate limitation lists the extension codes the stream uses. An unpickler
-looks each code up in its own process's copyreg extension registry and imports
-and calls the callable registered there, or refuses the file when the code is
-unregistered, so the file does not say which callable it is. Unpicklers refuse
-an extension code of 0, and read an `EXT4` code of 2^31 or more as negative and
+resolves each code through its process's copyreg registry or cache and refuses
+an unknown code. The stream alone cannot identify the registered object.
+
+In `pickle.references`, an `EXT1`, `EXT2` or `EXT4` row records a lookup
+of the registered object. A `REDUCE` row with the same `extension_code`
+records a separate request to call it. The reference count in
+`pickle.callables` includes both kinds of observations, so it cannot
+serve as a call count.
+
+Unpicklers refuse an extension code of 0, and read an `EXT4` code of 2^31 or more as negative and
 refuse it too; REA reports both as malformed.
 This is an observation of what the stream states, not a malware verdict: an
 allow-listed name is not proof of safety, and a foreign name is not proof of
